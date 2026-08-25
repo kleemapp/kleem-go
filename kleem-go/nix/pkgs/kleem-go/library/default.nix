@@ -1,0 +1,72 @@
+{
+  pkgs,
+  self,
+  meta,
+  version,
+  stdenv,
+}:
+
+let
+  optionalString = pkgs.lib.optionalString;
+in pkgs.buildGoModule {
+  pname = "status-go";
+  src = builtins.path { path = ./../../../..; name = "status-go-library"; };
+  vendorHash = "sha256-bHCv+xwNsxSStt27KCC2g3gUeKf3WBW6BuDlGGJOYJw=";
+
+  inherit meta version;
+
+  nativeBuildInputs = let
+    # Fixes fatal: not a git repository (or any of the parent directories): .git
+    fakeGit = pkgs.writeScriptBin "git" "echo ${version}";
+  in
+    with pkgs; [
+      mockgen
+      protoc-gen-go
+      protobuf3_24
+      fakeGit
+  ];
+
+  phases = ["unpackPhase" "configurePhase" "buildPhase"];
+
+  # https://pkg.go.dev/net#hdr-Name_Resolution
+  # https://github.com/status-im/status-mobile/issues/19736
+  # https://github.com/status-im/status-mobile/issues/19581
+  # TODO: try removing when go is upgraded to 1.22
+  GODEBUG = "netdns=cgo+2";
+
+  # Since go 1.21 status-go compiled library includes references to cgo runtime.
+  # FIXME: Remove this when go 1.23 or later versions fix this madness.
+  allowGoReference = true;
+
+  # Code generation should be run before buildPhase because buildGoModule
+  # performs dependency inspection before buildPhase, and will fail if generated files are missing.
+  preBuild = ''
+    # this line removes a bug where value of $HOME is set to a non-writable /homeless-shelter dir
+    export HOME=$TMPDIR
+
+    make generate \
+        NIM_SDS_INC_DIR="${pkgs.libsds}/include" \
+        NIM_SDS_LIB_DIR="${pkgs.libsds}/lib" \
+        GO_GENERATE_CMD='go generate'
+  '';
+
+  # Build the Go library
+  #
+  # ld flags and netgo tag are necessary for integration tests to work on MacOS
+  # https://github.com/status-im/status-mobile/issues/20135
+  #
+  # Also set CLEANUP_GENERATED_FILES_DRY_RUN=true to avoid running cleanup_generated_files.sh script,
+  # which is not available at this phase, because buildGoModule only copies Go files.
+  buildPhase = ''
+    # this line removes a bug where value of $HOME is set to a non-writable /homeless-shelter dir
+    export HOME=$TMPDIR
+    make statusgo-library \
+        NIM_SDS_INC_DIR="${pkgs.libsds}/include" \
+        NIM_SDS_LIB_DIR="${pkgs.libsds}/lib" \
+        STATUS_GO_BINDINGS_PATH="$NIX_BUILD_TOP" \
+        STATUS_GO_LIBRARY_OUT="$out" \
+        CLEANUP_GENERATED_FILES=false \
+        GO_GENERATE_CMD='go generate'
+    runHook postBuild
+  '';
+}

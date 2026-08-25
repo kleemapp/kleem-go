@@ -1,0 +1,166 @@
+package protocol
+
+import (
+	"github.com/libp2p/go-libp2p/core/peer"
+	"go.uber.org/zap"
+
+	gocommon "github.com/kleemapp/kleem-go/common"
+	"github.com/kleemapp/kleem-go/params"
+	messagingtypes "github.com/kleemapp/kleem-go/pkg/messaging/types"
+	"github.com/kleemapp/kleem-go/signal"
+)
+
+func (m *Messenger) AllMailservers() ([]messagingtypes.StoreNode, error) {
+	// Get configured fleet
+	fleet, err := m.getFleet()
+	if err != nil {
+		return nil, err
+	}
+
+	return m.allMailserversByFleet(fleet)
+}
+
+func (m *Messenger) allMailserversByFleet(fleet string) ([]messagingtypes.StoreNode, error) {
+	// Get default mailservers for given fleet
+	allMailservers := params.DefaultStoreNodes(fleet)
+	return allMailservers, nil
+}
+
+func (m *Messenger) getFleet() (string, error) {
+	var fleet string
+	dbFleet, err := m.settings.GetFleet()
+	if err != nil {
+		return "", err
+	}
+	if dbFleet != "" {
+		fleet = dbFleet
+	} else if m.config.clusterConfig.Fleet != "" {
+		fleet = m.config.clusterConfig.Fleet
+	} else {
+		fleet = params.FleetKleemProd
+	}
+	return fleet, nil
+}
+
+func (m *Messenger) asyncRequestAllHistoricMessages() {
+	if !m.config.codeControlFlags.AutoRequestHistoricMessages {
+		return
+	}
+
+	m.logger.Debug("asyncRequestAllHistoricMessages")
+
+	go func() {
+		defer gocommon.LogOnPanic()
+		_, err := m.RequestAllHistoricMessages(true)
+		if err != nil {
+			m.logger.Error("failed to request historic messages", zap.Error(err))
+		}
+	}()
+}
+
+func (m *Messenger) GetPinnedStorenode() (peer.AddrInfo, error) {
+	fleet, err := m.getFleet()
+	if err != nil {
+		return peer.AddrInfo{}, err
+	}
+
+	pinnedMailservers, err := m.settings.GetPinnedMailservers()
+	if err != nil {
+		return peer.AddrInfo{}, err
+	}
+
+	pinnedMailserver, ok := pinnedMailservers[fleet]
+	if !ok {
+		return peer.AddrInfo{}, nil
+	}
+
+	allMailservers, err := m.allMailserversByFleet(fleet)
+	if err != nil {
+		return peer.AddrInfo{}, err
+	}
+
+	for _, c := range allMailservers {
+		if c.ID == pinnedMailserver {
+			return c.PeerInfo()
+		}
+	}
+
+	return peer.AddrInfo{}, nil
+}
+
+func (m *Messenger) UseStorenodes() (bool, error) {
+	return m.settings.CanUseMailservers()
+}
+
+func (m *Messenger) Storenodes() ([]peer.AddrInfo, error) {
+	mailservers, err := m.AllMailservers()
+	if err != nil {
+		return nil, err
+	}
+
+	var result []peer.AddrInfo
+	for _, m := range mailservers {
+
+		peerInfo, err := m.PeerInfo()
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, peerInfo)
+	}
+
+	return result, nil
+}
+
+func (m *Messenger) checkForStorenodeCycleSignals() {
+	defer gocommon.LogOnPanic()
+	defer m.shutdownWaitGroup.Done()
+
+	changed := m.messaging.OnStorenodeChanged()
+	notWorking := m.messaging.OnStorenodeNotWorking()
+	available := m.messaging.OnStorenodeAvailable()
+
+	allMailservers, err := m.AllMailservers()
+	if err != nil {
+		m.logger.Error("Could not retrieve mailserver list", zap.Error(err))
+		return
+	}
+
+	mailserverMap := make(map[peer.ID]messagingtypes.StoreNode)
+	for _, ms := range allMailservers {
+		peerID, err := ms.PeerID()
+		if err != nil {
+			m.logger.Error("could not retrieve peerID", zap.Error(err))
+			return
+		}
+		mailserverMap[peerID] = ms
+	}
+
+	for {
+		select {
+		case <-m.quit:
+			return
+		case <-m.ctx.Done():
+			return
+		case <-notWorking:
+			signal.SendStoreNodeNotWorking()
+
+		case activeMailserver := <-changed:
+			if activeMailserver != "" {
+				ms, ok := mailserverMap[activeMailserver]
+				if ok {
+					signal.SendStoreNodeChanged(&ms)
+				}
+			} else {
+				signal.SendStoreNodeChanged(nil)
+			}
+		case activeMailserver := <-available:
+			if activeMailserver != "" {
+				ms, ok := mailserverMap[activeMailserver]
+				if ok {
+					signal.SendStoreNodeAvailable(&ms)
+				}
+				m.asyncRequestAllHistoricMessages()
+			}
+		}
+	}
+}

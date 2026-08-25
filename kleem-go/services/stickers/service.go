@@ -1,0 +1,70 @@
+package stickers
+
+import (
+	"context"
+
+	ethRpc "github.com/ethereum/go-ethereum/rpc"
+
+	accsmanagement "github.com/kleemapp/kleem-go/internal/accounts-management"
+	"github.com/kleemapp/kleem-go/internal/db/multiaccounts/accounts"
+	"github.com/kleemapp/kleem-go/internal/ipfs"
+	"github.com/kleemapp/kleem-go/internal/rpc"
+	"github.com/kleemapp/kleem-go/params"
+	"github.com/kleemapp/kleem-go/server"
+	"github.com/kleemapp/kleem-go/services/wallet/pendingtxtracker"
+)
+
+// NewService initializes service instance.
+func NewService(acc *accounts.Database, rpcClient *rpc.Client, accountsManager *accsmanagement.AccountsManager, config *params.NodeConfig,
+	downloader *ipfs.Downloader, httpServer *server.MediaServer, pendingTracker *pendingtxtracker.PendingTxTracker) *Service {
+	ctx, cancel := context.WithCancel(context.Background())
+
+	return &Service{
+		accountsDB:      acc,
+		rpcClient:       rpcClient,
+		accountsManager: accountsManager,
+		downloader:      downloader,
+		httpServer:      httpServer,
+		ctx:             ctx,
+		cancel:          cancel,
+		api:             NewAPI(ctx, acc, rpcClient, accountsManager, pendingTracker, downloader, httpServer),
+	}
+}
+
+// Service is a browsers service.
+type Service struct {
+	accountsDB      *accounts.Database
+	rpcClient       *rpc.Client
+	accountsManager *accsmanagement.AccountsManager
+	downloader      *ipfs.Downloader
+	httpServer      *server.MediaServer
+	ctx             context.Context
+	cancel          context.CancelFunc
+	api             *API
+}
+
+// Start a service.
+func (s *Service) Start() error {
+	return nil
+}
+
+// Stop a service.
+func (s *Service) Stop() error {
+	s.cancel()
+	return nil
+}
+
+func (s *Service) API() *API {
+	return s.api
+}
+
+// APIs returns list of available RPC APIs.
+func (s *Service) APIs() []ethRpc.API {
+	return []ethRpc.API{
+		{
+			Namespace: "stickers",
+			Version:   "0.1.0",
+			Service:   s.api,
+		},
+	}
+}

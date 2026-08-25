@@ -1,0 +1,190 @@
+import json
+import uuid as uuid_lib
+
+import pytest
+from web3 import Web3
+
+from clients.contract_deployers.snt import (
+    SNTV2_ABI,
+    SNT_TOKEN_CONTROLLER_ABI,
+)
+from resources.constants import (
+    DEPLOYER_ACCOUNT,
+    ANVIL_NETWORK_ID,
+    NATIVE_TOKEN_ADDRESS,
+)
+from resources.constants import BURN_ADDRESS
+from utils import wallet_utils
+
+EventActivityFilteringDone = "wallet-activity-filtering-done"
+EventActivityFilteringUpdate = "wallet-activity-filtering-entries-updated"
+EventActivitySessionUpdated = "wallet-activity-session-updated"
+
+
+def validate_entry(entry, tx_data):
+    assert entry["transaction"]["chainId"] == tx_data["tx_status"]["chainId"]
+    assert entry["transaction"]["hash"] == tx_data["tx_status"]["hash"]
+
+
+@pytest.mark.wallet
+@pytest.mark.rpc
+@pytest.mark.activity
+class TestWalletActivitySession:
+
+    @staticmethod
+    def _token_list_to_token_overrides(token_list):
+        token_overrides = []
+        for token_chain_id, token_address in token_list.items():
+            token_overrides.append(
+                {
+                    "chainId": token_chain_id,
+                    "address": token_address,
+                }
+            )
+        return token_overrides
+
+    def get_snt_contract(self):
+        return self.anvil_client.eth.contract(address=self.snt_address, abi=SNTV2_ABI)
+
+    def get_snt_token_controller(self):
+        return self.anvil_client.eth.contract(address=self.snt_controller_address, abi=SNT_TOKEN_CONTROLLER_ABI)
+
+    def mint_snt(self, address, amount):
+        snt_controller = self.get_snt_token_controller()
+        tx_hash = snt_controller.functions.generateTokens(address, amount).transact()
+        self.anvil_client.eth.wait_for_transaction_receipt(tx_hash)
+
+    @pytest.fixture(autouse=True)
+    def setup_backend(self, funded_new_profile, anvil_client, multicall3_deployer, snt_addresses):
+        # Setup contracts and deployers
+        self.anvil_client = anvil_client
+        self.anvil_client.eth.default_account = Web3.to_checksum_address(DEPLOYER_ACCOUNT.address)
+        self.snt_address = snt_addresses["snt"]
+        self.snt_controller_address = snt_addresses["controller"]
+        self.erc20_token_list = {ANVIL_NETWORK_ID: self.snt_address}
+        token_overrides = self._token_list_to_token_overrides(self.erc20_token_list)
+
+        # Create backend with fresh funded profile
+        self.rpc_client, self.wallet_address = funded_new_profile(
+            name="rpc_client", token_overrides=token_overrides, multicall_contract_address=multicall3_deployer.contract_address
+        )
+
+        self.mint_snt(self.wallet_address, 1000000000000000000000000)
+
+    def test_wallet_start_activity_filter_session(self):
+        uuid = str(uuid_lib.uuid4())
+        amount_in = "0xde0b6b3a7640000"
+
+        native_token_key = wallet_utils.get_token_key(ANVIL_NETWORK_ID, NATIVE_TOKEN_ADDRESS)
+        input_params = {
+            "uuid": uuid,
+            "sendType": 0,
+            "addrFrom": self.wallet_address,
+            "addrTo": BURN_ADDRESS,
+            "amountIn": amount_in,
+            "amountOut": "0x0",
+            "tokenKey": native_token_key,
+            "tokenIDIsOwnerToken": False,
+            "toTokenKey": native_token_key,
+            "fromChainID": ANVIL_NETWORK_ID,
+            "toChainID": ANVIL_NETWORK_ID,
+            "gasFeeMode": 1,
+            # params for building tx from route
+            "slippagePercentage": 0,
+        }
+
+        tx_data = []  # (routes, build_tx, tx_signatures, tx_status)
+        # Set up a transactions for account before starting session
+        tx_data.append(wallet_utils.send_router_transaction(self.rpc_client, **input_params))
+
+        # Start activity session
+        params = [
+            [self.wallet_address],
+            [self.rpc_client.network_id],  # type: ignore
+            {
+                "period": {"startTimestamp": 0, "endTimestamp": 0},
+                "types": [],
+                "statuses": [],
+                "counterpartyAddresses": [],
+                "assets": [],
+                "collectibles": [],
+                "filterOutAssets": False,
+                "filterOutCollectibles": False,
+            },
+            10,
+        ]
+        with self.rpc_client.expect_signal(
+            "wallet", accept_fn=lambda signal: signal["event"]["type"] == EventActivityFilteringDone, timeout=10
+        ) as exp:
+            response = self.rpc_client.wallet_service.start_activity_filter_session_v2(params)
+        event_response = exp.result["event"]
+
+        # Check response
+        sessionID = int(response)
+        assert sessionID > 0
+
+        # Check response event
+        assert int(event_response["requestId"]) == sessionID
+        message = json.loads(event_response["message"].replace("'", '"'))
+        assert int(message["errorCode"]) == 1
+        assert len(message["activities"]) > 0  # Should have at least 1 entry
+        # First activity entry should match last sent transaction
+        validate_entry(message["activities"][0], tx_data[-1])
+
+        # Trigger new ETH transfer
+        uuid = str(uuid_lib.uuid4())
+        input_params["uuid"] = uuid
+
+        with self.rpc_client.expect_signal(
+            "wallet",
+            accept_fn=lambda signal: signal["event"]["type"] == EventActivitySessionUpdated and signal["event"]["requestId"] == sessionID,
+            timeout=10,
+        ) as exp:
+            tx_data.append(wallet_utils.send_router_transaction(self.rpc_client, **input_params))
+        event_response = exp.result["event"]
+
+        # Check response event
+        assert int(event_response["requestId"]) == sessionID
+        message = json.loads(event_response["message"].replace("'", '"'))
+        assert message["hasNewOnTop"]  # New entries reported
+
+        # Trigger new STT transfer
+        uuid = str(uuid_lib.uuid4())
+        input_params["uuid"] = uuid
+        input_params["tokenID"] = "SNT"
+        with self.rpc_client.expect_signal(
+            "wallet",
+            accept_fn=lambda signal: signal["event"]["type"] == EventActivitySessionUpdated and signal["event"]["requestId"] == sessionID,
+            timeout=10,
+        ) as exp:
+            tx_data.append(wallet_utils.send_router_transaction(self.rpc_client, **input_params))
+        event_response = exp.result["event"]
+
+        # Check response event
+        assert int(event_response["requestId"]) == sessionID
+        message = json.loads(event_response["message"].replace("'", '"'))
+        assert message["hasNewOnTop"]  # New entries reported
+
+        # Reset activity session
+        with self.rpc_client.expect_signal(
+            "wallet",
+            accept_fn=lambda signal: signal["event"]["type"] == EventActivityFilteringDone and signal["event"]["requestId"] == sessionID,
+            timeout=10,
+        ) as exp:
+            self.rpc_client.wallet_service.reset_activity_filter_session(sessionID)
+        event_response = exp.result["event"]
+
+        # Check response event
+        assert int(event_response["requestId"]) == sessionID
+        message = json.loads(event_response["message"].replace("'", '"'))
+        assert int(message["errorCode"]) == 1
+        assert len(message["activities"]) > 2  # Should have at least 3 entries
+
+        # First activity entry should match last sent transaction
+        validate_entry(message["activities"][0], tx_data[-1])
+
+        # Second activity entry should match second to last sent transaction
+        validate_entry(message["activities"][1], tx_data[-2])
+
+        # Third activity entry should match third to last sent transaction
+        validate_entry(message["activities"][2], tx_data[-3])

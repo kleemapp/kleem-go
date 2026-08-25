@@ -1,0 +1,9 @@
+build/bin/
+*.so
+*.so.*
+*.dll
+*.a
+*.exe
+*-bin
+node_modules/
+*.log

@@ -1,0 +1,32 @@
+### Start Messenger
+# @name StartMessenger
+POST {{address}}/statusgo/CallRPC
+
+{
+    "jsonrpc": "2.0",
+    "id": "{{$uuid}}",
+    "method": "wakuext_startMessenger",
+    "params": []
+}
+
+### Start Wallet
+# @name StartWallet
+POST {{address}}/statusgo/CallRPC
+
+{
+    "jsonrpc": "2.0",
+    "id": "{{$uuid}}",
+    "method": "wallet_startWallet",
+    "params": []
+}
+
+###
+# @name GetSettings
+POST {{address}}/statusgo/CallRPC
+
+{
+    "jsonrpc": "2.0",
+    "id": "{{$uuid}}",
+    "method": "settings_getSettings",
+    "params": []
+}

@@ -1,0 +1,82 @@
+package main
+
+import (
+	"flag"
+	"os"
+	"os/signal"
+	"syscall"
+
+	"go.uber.org/zap"
+
+	"github.com/kleemapp/kleem-go/cmd/kleem-backend/server"
+	"github.com/kleemapp/kleem-go/common"
+	logutils "github.com/kleemapp/kleem-go/internal/logutils"
+	kleemgo "github.com/kleemapp/kleem-go/mobile"
+	"github.com/kleemapp/kleem-go/pkg/sentry"
+	"github.com/kleemapp/kleem-go/pkg/version"
+)
+
+var (
+	address      = flag.String("address", "127.0.0.1:0", "host:port to listen")
+	pprofEnabled = flag.Bool("pprof", false, "enable pprof")
+	logger       *zap.Logger
+)
+
+func init() {
+	logSettings := logutils.LogSettings{
+		Enabled: true,
+		Level:   "INFO",
+	}
+	if err := logutils.OverrideRootLoggerWithConfig(logSettings); err != nil {
+		panic(err)
+	}
+
+	logger = logutils.ZapLogger()
+}
+
+func main() {
+	sentry.MustInit(
+		sentry.WithDefaultEnvironmentDSN(),
+		sentry.WithContext("kleem-backend", version.Version()),
+	)
+	defer sentry.Recover()
+
+	flag.Parse()
+	go func() {
+		defer common.LogOnPanic()
+		handleInterrupts()
+	}()
+
+	srv := server.NewServer(
+		logger.Named("server"),
+		server.WithProfiling(*pprofEnabled),
+	)
+	srv.Setup()
+
+	err := srv.Listen(*address)
+	if err != nil {
+		logger.Error("failed to start server", zap.Error(err))
+		return
+	}
+
+	logger.Info("kleem-backend started",
+		zap.String("address", srv.Address()),
+		zap.String("version", version.Version()),
+		zap.String("gitCommit", version.GitCommit()),
+	)
+	srv.RegisterMobileAPI()
+	srv.Serve()
+}
+
+// handleInterrupts catches interrupt signal (SIGTERM/SIGINT) and
+// gracefully logouts and stops the node.
+func handleInterrupts() {
+	ch := make(chan os.Signal, 1)
+	signal.Notify(ch, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(ch)
+
+	receivedSignal := <-ch
+	logger.Info("interrupt signal received", zap.Stringer("signal", receivedSignal))
+	_ = kleemgo.Logout()
+	os.Exit(0)
+}

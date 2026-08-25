@@ -1,0 +1,81 @@
+#!/usr/bin/env groovy
+library 'status-jenkins-lib@v1.9.39'
+
+pipeline {
+  agent {
+    docker {
+      label 'linuxcontainer'
+      image 'harbor.status.im/infra/ci-build-containers:linux-base-1.0.0'
+      args '--volume=/nix:/nix ' +
+           '--volume=/etc/nix:/etc/nix ' +
+           '--volume=/var/run/docker.sock:/var/run/docker.sock ' +
+           '--network=host ' +
+           '--user jenkins'
+    }
+  }
+
+  triggers {
+    // Nightly at 2am
+    cron 'H 2 * * *'
+  }
+
+  parameters {
+    string(
+      name: 'BRANCH',
+      defaultValue: 'develop',
+      description: 'Name of branch to build.'
+    )
+  }
+
+  options {
+    timestamps()
+    /* Prevent Jenkins jobs from running forever */
+    timeout(time: 50, unit: 'MINUTES')
+    disableConcurrentBuilds()
+    disableRestartFromStage()
+    /* manage how many builds we keep */
+    buildDiscarder(logRotator(
+      numToKeepStr: '10',
+      daysToKeepStr: '30',
+      artifactNumToKeepStr: '1',
+      artifactDaysToKeepStr: '30',
+    ))
+  }
+
+  stages {
+    stage('Benchmark Tests') {
+      steps {
+        script {
+          nix.develop('make benchmark', pure: false)
+       }
+     }
+   }
+    stage('Push Results') {
+      steps {
+        sshagent(credentials: ['status-go-benchmarks-deploy-key']) {
+          sh './scripts/push_benchmark.sh'
+        }
+      }
+    }
+  } // stages
+
+  post {
+    always {
+      script {
+        junit(
+          testResults: 'tests-functional/.results/reports/*.xml',
+          skipOldReports: true,
+          skipPublishingChecks: true,
+          skipMarkingBuildUnstable: true,
+        )
+      }
+    }
+    cleanup {
+      sh '''
+        docker ps -a --filter "name=status-go-func-tests-${BUILD_ID}" -q | xargs -r docker rm -f
+      '''
+      cleanWs(disableDeferredWipeout: true, deleteDirs: true)
+      dir(env.WORKSPACE_TMP) { deleteDir() }
+    }
+  } // post
+} // pipeline
